@@ -1,0 +1,843 @@
+import asyncio
+import logging
+import base64
+import os
+import httpx
+from aiohttp import web
+from aiogram import Bot, Dispatcher
+from aiogram.filters import Command
+from aiogram.types import (
+    InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo, Message, CallbackQuery
+)
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+
+logging.basicConfig(level=logging.INFO)
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+API_URL = os.getenv("API_URL", "https://rift-api-hzv9.onrender.com")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://glittery-dolphin-1fbc26.netlify.app")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher(storage=MemoryStorage())
+
+notified_participants = set()
+poll_initialized = False
+ADMIN_HEADERS = {"X-Bot-Token": BOT_TOKEN}
+
+
+class CreateTour(StatesGroup):
+    title = State()
+    fee = State()
+    map_name = State()
+    map_image = State()
+
+
+class ResultFlow(StatesGroup):
+    entering_place = State()
+
+
+def admin_only(func):
+    import inspect
+    needs_state = 'state' in inspect.signature(func).parameters
+    async def wrapper(message: Message, state=None, **kwargs):
+        if message.from_user.id != ADMIN_ID:
+            await message.answer("Эта команда только для владельца.")
+            return
+        if needs_state and state is not None:
+            return await func(message, state)
+        return await func(message)
+    return wrapper
+
+
+async def api_get(path, admin=False, **params):
+    headers = ADMIN_HEADERS if admin else None
+    async with httpx.AsyncClient(timeout=30) as client:
+        r = await client.get(API_URL + path, params=params, headers=headers)
+        return r.json()
+
+
+async def api_post(path, payload, admin=False):
+    headers = ADMIN_HEADERS if admin else None
+    async with httpx.AsyncClient(timeout=30) as client:
+        r = await client.post(API_URL + path, json=payload, headers=headers)
+        return r.json()
+
+
+async def poll_pending():
+    global poll_initialized
+    while True:
+        try:
+            data = await api_get("/api/admin/tournaments", admin=True)
+            if data.get("status") == "ok":
+                for t in data.get("tournaments", []):
+                    if t.get("pending_count", 0) > 0:
+                        pdata = await api_get(
+                            f"/api/admin/tournaments/{t['id']}/participants",
+                            admin=True
+                        )
+                        if pdata.get("status") == "ok":
+                            for p in pdata.get("participants", []):
+                                if p["status"] == "pending_payment" and p["id"] not in notified_participants:
+                                    notified_participants.add(p["id"])
+                                    if poll_initialized:
+                                        try:
+                                            await bot.send_message(
+                                                ADMIN_ID,
+                                                f"🆕 Новая заявка на турнир #{t['id']} «{t['title']}»\n"
+                                                f"Игрок: {p['bs_nick']} ({p['bs_tag']})\n"
+                                                f"Отправитель: {p['payment_sender_name'] or '—'}\n"
+                                                f"Заявка #{p['id']}\n\n"
+                                                f"/approve {p['id']}  /reject {p['id']}"
+                                            )
+                                        except Exception as e:
+                                            logging.error(f"send error: {e}")
+
+                    if t.get("status") == "open" and not t.get("start_notified") and t.get("paid_count", 0) >= 9:
+                        if poll_initialized:
+                            try:
+                                pdata = await api_get(
+                                    f"/api/admin/tournaments/{t['id']}/participants",
+                                    admin=True
+                                )
+                                if pdata.get("status") == "ok":
+                                    participants = [x for x in pdata.get("participants", []) if x["status"] == "paid"]
+                                    for p in participants:
+                                        try:
+                                            await bot.send_message(
+                                                p["telegram_id"],
+                                                f"🎮 Турнир «{t['title']}» стартует!\n"
+                                                f"Набралось 9 участников. Организатор запустит матч в ближайшее время.\n"
+                                                f"Открой Mini App, чтобы посмотреть список участников и карту."
+                                            )
+                                        except Exception as e:
+                                            logging.error(f"start notify to player error: {e}")
+                                    await bot.send_message(
+                                        ADMIN_ID,
+                                        f"🎮 Турнир #{t['id']} «{t['title']}» заполнен (9/9).\n"
+                                        f"Все участники уведомлены о старте.\n"
+                                        f"Когда матч будет отыгран — введи результаты: /result {t['id']}"
+                                    )
+                                    await api_post("/api/admin/tournaments/start_notified", {
+                                        "tournament_id": t["id"]
+                                    }, admin=True)
+                            except Exception as e:
+                                logging.error(f"start notify error: {e}")
+            poll_initialized = True
+        except Exception as e:
+            logging.error(f"poll error: {e}")
+        await asyncio.sleep(15)
+
+
+@dp.message(Command("start"))
+async def cmd_start(message: Message):
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Открыть RIFT", web_app=WebAppInfo(url=WEBAPP_URL))]
+    ])
+    await message.answer(
+        f"Привет, {message.from_user.first_name}! Это RIFT. Жми кнопку ниже:",
+        reply_markup=kb
+    )
+
+
+@dp.message(Command("admin"))
+@admin_only
+async def cmd_admin(message: Message):
+    text = (
+        "Команды владельца:\n\n"
+        "ТУРНИРЫ:\n"
+        "/newtour — создать (с шаблоном или с нуля)\n"
+        "/tournaments — список турниров\n"
+        "/tour <id> — детали турнира\n"
+        "/deltour <id> — удалить (не завершённый)\n"
+        "/result <id> — ввести результаты\n"
+        "/editresult <id> — переписать результаты\n"
+        "/payouts <id> — реквизиты для выплат\n\n"
+        "РЕДАКТИРОВАНИЕ:\n"
+        "/settour <id> title/fee/map <значение>\n"
+        "/tourphoto <id> — прикрепить фото (ответом на фото)\n"
+        "/setprize <id> <место 1-9> <сумма>\n\n"
+        "ШАБЛОН:\n"
+        "/savetemplate <id>, /template, /cleartemplate\n\n"
+        "УЧАСТНИКИ:\n"
+        "/approve <participant_id>, /reject <participant_id>\n\n"
+        "НАСТРОЙКИ:\n"
+        "/setdetails <текст>, /details"
+    )
+    await message.answer(text)
+
+
+@dp.message(Command("setdetails"))
+@admin_only
+async def cmd_setdetails(message: Message):
+    args = message.text.split(maxsplit=1)
+    if len(args) < 2:
+        await message.answer("Использование: /setdetails СБП +7 999 123-45-67 (Т-Банк)")
+        return
+    text = args[1].strip()
+    data = await api_post("/api/admin/settings", {
+        "key": "payment_details", "value": text
+    }, admin=True)
+    if data.get("status") == "ok":
+        await message.answer("Реквизиты обновлены.")
+    else:
+        await message.answer(f"Ошибка: {data.get('message')}")
+
+
+@dp.message(Command("details"))
+@admin_only
+async def cmd_details(message: Message):
+    data = await api_get("/api/settings")
+    text = (data.get("settings") or {}).get("payment_details", "—")
+    await message.answer(f"Текущие реквизиты:\n{text}")
+
+
+@dp.message(Command("savetemplate"))
+@admin_only
+async def cmd_savetemplate(message: Message):
+    args = message.text.split()
+    if len(args) != 2 or not args[1].isdigit():
+        await message.answer("Использование: /savetemplate <id>")
+        return
+    tid = int(args[1])
+    tdata = await api_get(f"/api/tournaments/{tid}")
+    if tdata.get("status") != "ok":
+        await message.answer(f"Ошибка: {tdata.get('message')}")
+        return
+    t = tdata["tournament"]
+    prizes = tdata.get("prizes", [])
+    template = {
+        "title": t["title"],
+        "entry_fee": t["entry_fee"],
+        "map_name": t.get("map_name"),
+        "map_image": t.get("map_image"),
+        "prizes": [{"place": p["place"], "prize": p["prize"]} for p in prizes]
+    }
+    data = await api_post("/api/admin/template/save", {"template": template}, admin=True)
+    if data.get("status") == "ok":
+        has_photo = "есть" if template.get("map_image") else "нет"
+        prizes_str = ", ".join([f"{p['place']}→{p['prize']}₽" for p in template["prizes"]])
+        await message.answer(
+            f"Шаблон сохранён:\n"
+            f"Название: {template['title']}\n"
+            f"Взнос: {template['entry_fee']} ₽\n"
+            f"Карта: {template.get('map_name') or '—'}\n"
+            f"Фото карты: {has_photo}\n"
+            f"Призы: {prizes_str}"
+        )
+    else:
+        await message.answer(f"Ошибка: {data.get('message')}")
+
+
+@dp.message(Command("template"))
+@admin_only
+async def cmd_template(message: Message):
+    data = await api_get("/api/admin/template", admin=True)
+    if data.get("status") != "ok":
+        await message.answer(f"Ошибка: {data.get('message')}")
+        return
+    tmpl = data.get("template")
+    if not tmpl:
+        await message.answer("Шаблона нет. Создай через /savetemplate <id>.")
+        return
+    has_photo = "есть" if tmpl.get("map_image") else "нет"
+    prizes_str = ", ".join([f"{p['place']}→{p['prize']}₽" for p in tmpl.get("prizes", [])])
+    await message.answer(
+        f"Текущий шаблон:\n"
+        f"Название: {tmpl.get('title')}\n"
+        f"Взнос: {tmpl.get('entry_fee')} ₽\n"
+        f"Карта: {tmpl.get('map_name') or '—'}\n"
+        f"Фото карты: {has_photo}\n"
+        f"Призы: {prizes_str}"
+    )
+
+
+@dp.message(Command("cleartemplate"))
+@admin_only
+async def cmd_cleartemplate(message: Message):
+    data = await api_post("/api/admin/template/save", {"template": None}, admin=True)
+    if data.get("status") == "ok":
+        await message.answer("Шаблон удалён.")
+    else:
+        await message.answer(f"Ошибка: {data.get('message')}")
+
+
+@dp.message(Command("cancel"))
+async def cmd_cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Отменено.")
+
+
+@dp.message(Command("newtour"))
+@admin_only
+async def cmd_newtour(message: Message, state: FSMContext):
+    await state.clear()
+    tdata = await api_get("/api/admin/template", admin=True)
+    tmpl = tdata.get("template") if tdata.get("status") == "ok" else None
+    if not tmpl:
+        await state.set_state(CreateTour.title)
+        await message.answer("Шаблона нет. Создаём с нуля.\n\nШаг 1/4. Введи название турнира:")
+        return
+    has_photo = "есть" if tmpl.get("map_image") else "нет"
+    prizes_str = ", ".join([f"{p['place']}→{p['prize']}₽" for p in tmpl.get("prizes", [])])
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="Да, использовать", callback_data="tpl:yes"),
+            InlineKeyboardButton(text="Нет, с нуля", callback_data="tpl:no")
+        ]
+    ])
+    await message.answer(
+        f"Использовать сохранённый шаблон?\n\n"
+        f"Название: {tmpl.get('title')}\n"
+        f"Взнос: {tmpl.get('entry_fee')} ₽\n"
+        f"Карта: {tmpl.get('map_name') or '—'}\n"
+        f"Фото карты: {has_photo}\n"
+        f"Призы: {prizes_str}",
+        reply_markup=kb
+    )
+
+
+@dp.callback_query(lambda c: c.data and c.data.startswith("tpl:"))
+async def cb_template_choice(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Нет прав")
+        return
+    if callback.data == "tpl:yes":
+        tdata = await api_get("/api/admin/template", admin=True)
+        tmpl = tdata.get("template") if tdata.get("status") == "ok" else None
+        if not tmpl:
+            await callback.message.edit_text("Шаблон не найден. Начни заново /newtour")
+            await callback.answer()
+            return
+        await state.update_data(use_template=True, template=tmpl)
+        await state.set_state(CreateTour.title)
+        await callback.message.edit_text(
+            f"Используем шаблон.\n\nШаг 1/1. Введи название турнира\n(по умолчанию: {tmpl.get('title')}):"
+        )
+    else:
+        await state.update_data(use_template=False)
+        await state.set_state(CreateTour.title)
+        await callback.message.edit_text("Ок, с нуля.\n\nШаг 1/4. Введи название турнира:")
+    await callback.answer()
+
+
+@dp.message(CreateTour.title)
+async def step_title(message: Message, state: FSMContext):
+    title = message.text.strip()
+    if len(title) < 2:
+        await message.answer("Название слишком короткое. Попробуй ещё:")
+        return
+    data = await state.get_data()
+    use_template = data.get("use_template", False)
+    if use_template:
+        tmpl = data.get("template") or {}
+        await state.clear()
+        payload = {
+            "title": title,
+            "entry_fee": tmpl.get("entry_fee", 100),
+            "map_name": tmpl.get("map_name"),
+            "map_image": tmpl.get("map_image"),
+        }
+        result = await api_post("/api/admin/tournaments/create", payload, admin=True)
+        if result.get("status") != "ok":
+            await message.answer(f"Ошибка: {result.get('message')}")
+            return
+        t = result["tournament"]
+        prizes = tmpl.get("prizes") or []
+        if prizes:
+            await api_post("/api/admin/tournaments/prizes", {
+                "tournament_id": t["id"],
+                "prizes": prizes
+            }, admin=True)
+        text = f"Турнир #{t['id']} создан из шаблона.\n"
+        text += f"Название: {t['title']}\n"
+        text += f"Взнос: {t['entry_fee']} ₽\n"
+        if t.get("map_name"):
+            text += f"Карта: {t['map_name']}\n"
+        prizes_str = ", ".join([f"{p['place']}→{p['prize']}₽" for p in prizes])
+        text += f"Призы: {prizes_str or '0'}"
+        await message.answer(text)
+        return
+    await state.update_data(title=title)
+    await state.set_state(CreateTour.fee)
+    await message.answer("Шаг 2/4. Введи стоимость участия (число, в рублях):")
+
+
+@dp.message(CreateTour.fee)
+async def step_fee(message: Message, state: FSMContext):
+    if not message.text.strip().isdigit():
+        await message.answer("Нужно число. Попробуй ещё:")
+        return
+    fee = int(message.text.strip())
+    if fee < 0 or fee > 100000:
+        await message.answer("Некорректная сумма. Попробуй ещё:")
+        return
+    await state.update_data(fee=fee)
+    await state.set_state(CreateTour.map_name)
+    await message.answer("Шаг 3/4. Введи название карты:\n(или «-», чтобы пропустить)")
+
+
+@dp.message(CreateTour.map_name)
+async def step_map_name(message: Message, state: FSMContext):
+    val = message.text.strip()
+    map_name = None if val == "-" else val
+    await state.update_data(map_name=map_name)
+    await state.set_state(CreateTour.map_image)
+    await message.answer("Шаг 4/4. Прикрепи фото карты:\n(или «-», чтобы пропустить)")
+
+
+@dp.message(CreateTour.map_image)
+async def step_map_image(message: Message, state: FSMContext):
+    data = await state.get_data()
+    map_image = None
+    if message.photo:
+        file = await bot.download(message.photo[-1])
+        b64 = base64.b64encode(file.read()).decode()
+        map_image = f"data:image/jpeg;base64,{b64}"
+    elif message.text and message.text.strip() != "-":
+        await message.answer("Пришли фото карты или «-» чтобы пропустить.")
+        return
+    await state.clear()
+    result = await api_post("/api/admin/tournaments/create", {
+        "title": data["title"],
+        "entry_fee": data["fee"],
+        "map_name": data.get("map_name"),
+        "map_image": map_image,
+    }, admin=True)
+    if result.get("status") != "ok":
+        await message.answer(f"Ошибка: {result.get('message')}")
+        return
+    t = result["tournament"]
+    text = f"Турнир #{t['id']} создан.\n"
+    text += f"Название: {t['title']}\n"
+    text += f"Взнос: {t['entry_fee']} ₽\n"
+    if t.get("map_name"):
+        text += f"Карта: {t['map_name']}\n"
+    text += "\nПризы пока 0. Установи через /setprize <id> <место> <сумма>."
+    await message.answer(text)
+
+
+@dp.message(Command("tournaments"))
+@admin_only
+async def cmd_tournaments(message: Message):
+    data = await api_get("/api/admin/tournaments", admin=True)
+    if data.get("status") != "ok":
+        await message.answer(f"Ошибка: {data.get('message')}")
+        return
+    ts = data.get("tournaments", [])
+    if not ts:
+        await message.answer("Турниров нет. Создай: /newtour")
+        return
+    lines = ["Турниры:"]
+    for t in ts:
+        emoji = "🟢" if t["status"] == "open" else "🏁"
+        line = f"{emoji} #{t['id']} «{t['title']}» — {t['status']}"
+        if t.get("map_name"):
+            line += f" | карта: {t['map_name']}"
+        line += f"\n   оплачено: {t['paid_count']}/9, ожидает: {t['pending_count']}"
+        lines.append(line)
+    lines.append("\nДетали: /tour <id>")
+    await message.answer("\n".join(lines))
+
+
+@dp.message(Command("tour"))
+@admin_only
+async def cmd_tour(message: Message):
+    args = message.text.split()
+    if len(args) != 2 or not args[1].isdigit():
+        await message.answer("Использование: /tour <id>")
+        return
+    tid = int(args[1])
+    data = await api_get(f"/api/tournaments/{tid}")
+    if data.get("status") != "ok":
+        await message.answer(f"Ошибка: {data.get('message')}")
+        return
+    t = data["tournament"]
+    ps = data.get("participants", [])
+    prizes = data.get("prizes", [])
+    text = f"#{t['id']} «{t['title']}» ({t['status']})\n"
+    text += f"Взнос: {t['entry_fee']} ₽\n"
+    if t.get("map_name"):
+        text += f"Карта: {t['map_name']}\n"
+    text += "\nПризы по местам:\n"
+    text += ", ".join([f"{p['place']}→{p['prize']}₽" for p in prizes]) + "\n"
+    if ps:
+        text += "\nУчастники:\n"
+        for p in ps:
+            st = "✅" if p["status"] == "paid" else "⏳"
+            line = f"{st} #{p['id']} — {p['bs_nick']} ({p['bs_tag']})"
+            if p["status"] == "pending_payment":
+                line += f"\n   отправитель: {p['payment_sender_name'] or '—'}\n   /approve {p['id']}  /reject {p['id']}"
+            else:
+                if p.get("place"):
+                    line += f" | место {p['place']}, {p['prize']} ₽"
+            text += line + "\n"
+    else:
+        text += "\nУчастников нет.\n"
+    await message.answer(text)
+
+
+@dp.message(Command("settour"))
+@admin_only
+async def cmd_settour(message: Message):
+    parts = message.text.split(maxsplit=3)
+    if len(parts) < 4:
+        await message.answer(
+            "Использование:\n"
+            "/settour <id> title <новое>\n"
+            "/settour <id> fee <число>\n"
+            "/settour <id> map <название>"
+        )
+        return
+    try:
+        tid = int(parts[1])
+    except ValueError:
+        await message.answer("ID должен быть числом.")
+        return
+    field = parts[2].lower()
+    value = parts[3].strip()
+    payload = {"tournament_id": tid}
+    if field == "title":
+        payload["title"] = value
+    elif field == "fee":
+        if not value.isdigit():
+            await message.answer("Стоимость должна быть числом.")
+            return
+        payload["entry_fee"] = int(value)
+    elif field == "map":
+        payload["map_name"] = value
+    else:
+        await message.answer("Неизвестное поле. Доступно: title, fee, map")
+        return
+    data = await api_post("/api/admin/tournaments/update", payload, admin=True)
+    if data.get("status") == "ok":
+        await message.answer(f"Турнир #{tid} обновлён.")
+    else:
+        await message.answer(f"Ошибка: {data.get('message')}")
+
+
+@dp.message(Command("tourphoto"))
+@admin_only
+async def cmd_tourphoto(message: Message):
+    args = message.text.split()
+    if len(args) != 2 or not args[1].isdigit():
+        await message.answer("Ответь (reply) на фото командой /tourphoto <id>")
+        return
+    tid = int(args[1])
+    if not message.reply_to_message or not message.reply_to_message.photo:
+        await message.answer("Ответь (reply) на сообщение с фото и отправь /tourphoto <id>")
+        return
+    photo = message.reply_to_message.photo[-1]
+    file = await bot.download(photo)
+    b64 = base64.b64encode(file.read()).decode()
+    map_image = f"data:image/jpeg;base64,{b64}"
+    data = await api_post("/api/admin/tournaments/update", {
+        "tournament_id": tid, "map_image": map_image
+    }, admin=True)
+    if data.get("status") == "ok":
+        await message.answer(f"Фото карты для #{tid} обновлено.")
+    else:
+        await message.answer(f"Ошибка: {data.get('message')}")
+
+
+@dp.message(Command("setprize"))
+@admin_only
+async def cmd_setprize(message: Message):
+    parts = message.text.split()
+    if len(parts) != 4:
+        await message.answer("Использование: /setprize <id> <место 1-9> <сумма>")
+        return
+    if not (parts[1].isdigit() and parts[2].isdigit() and parts[3].isdigit()):
+        await message.answer("Все аргументы должны быть числами.")
+        return
+    tid, place, amount = int(parts[1]), int(parts[2]), int(parts[3])
+    if place < 1 or place > 9:
+        await message.answer("Место должно быть 1-9.")
+        return
+    data = await api_post("/api/admin/tournaments/prizes", {
+        "tournament_id": tid,
+        "prizes": [{"place": place, "prize": amount}]
+    }, admin=True)
+    if data.get("status") == "ok":
+        await message.answer(f"Приз за {place} место: {amount} ₽")
+    else:
+        await message.answer(f"Ошибка: {data.get('message')}")
+
+
+@dp.message(Command("deltour"))
+@admin_only
+async def cmd_deltour(message: Message):
+    args = message.text.split()
+    if len(args) != 2 or not args[1].isdigit():
+        await message.answer("Использование: /deltour <id>")
+        return
+    tid = int(args[1])
+    data = await api_post("/api/admin/tournaments/delete", {
+        "tournament_id": tid
+    }, admin=True)
+    if data.get("status") == "ok":
+        await message.answer(data["message"])
+    else:
+        await message.answer(f"Ошибка: {data.get('message')}")
+
+
+@dp.message(Command("approve"))
+@admin_only
+async def cmd_approve(message: Message):
+    args = message.text.split()
+    if len(args) != 2 or not args[1].isdigit():
+        await message.answer("Использование: /approve <participant_id>")
+        return
+    pid = int(args[1])
+    data = await api_post("/api/admin/tournaments/approve", {
+        "participant_id": pid
+    }, admin=True)
+    if data.get("status") == "ok":
+        await message.answer(f"Оплата заявки #{pid} подтверждена.")
+        try:
+            p = data.get("participant") or {}
+            player_tg = p.get("telegram_id")
+            if player_tg:
+                title = p.get("tournament_title") or ""
+                await bot.send_message(
+                    player_tg,
+                    f"✅ Твоя заявка на турнир «{title}» подтверждена!\n"
+                    f"Ты в списке участников. Открой Mini App, чтобы следить за турниром."
+                )
+        except Exception as e:
+            logging.error(f"notify approve error: {e}")
+    else:
+        await message.answer(f"Ошибка: {data.get('message')}")
+
+
+@dp.message(Command("reject"))
+@admin_only
+async def cmd_reject(message: Message):
+    args = message.text.split()
+    if len(args) != 2 or not args[1].isdigit():
+        await message.answer("Использование: /reject <participant_id>")
+        return
+    pid = int(args[1])
+    data = await api_post("/api/admin/tournaments/reject", {
+        "participant_id": pid
+    }, admin=True)
+    if data.get("status") == "ok":
+        await message.answer(f"Заявка #{pid} отклонена.")
+        try:
+            p = data.get("participant") or {}
+            player_tg = p.get("telegram_id")
+            if player_tg:
+                title = p.get("tournament_title") or ""
+                await bot.send_message(
+                    player_tg,
+                    f"❌ Твоя заявка на турнир «{title}» отклонена.\n"
+                    f"Если ты перевёл взнос — свяжись с организатором."
+                )
+        except Exception as e:
+            logging.error(f"notify reject error: {e}")
+    else:
+        await message.answer(f"Ошибка: {data.get('message')}")
+
+
+@dp.message(Command("result"))
+@admin_only
+async def cmd_result(message: Message, state: FSMContext):
+    args = message.text.split()
+    if len(args) != 2 or not args[1].isdigit():
+        await message.answer("Использование: /result <id_турнира>")
+        return
+    tid = int(args[1])
+    await _start_result_flow(message, state, tid, force=False)
+
+
+@dp.message(Command("editresult"))
+@admin_only
+async def cmd_editresult(message: Message, state: FSMContext):
+    args = message.text.split()
+    if len(args) != 2 or not args[1].isdigit():
+        await message.answer("Использование: /editresult <id_турнира>")
+        return
+    tid = int(args[1])
+    await _start_result_flow(message, state, tid, force=True)
+
+
+async def _start_result_flow(message: Message, state: FSMContext, tid: int, force: bool):
+    data = await api_get(f"/api/tournaments/{tid}")
+    if data.get("status") != "ok":
+        await message.answer(f"Ошибка: {data.get('message')}")
+        return
+    t = data["tournament"]
+    if t["status"] == "finished" and not force:
+        await message.answer(
+            "Турнир уже завершён.\n"
+            "Чтобы переписать результаты — /editresult " + str(tid)
+        )
+        return
+    ps = data.get("participants", [])
+    paid = [p for p in ps if p["status"] == "paid"]
+    if not paid:
+        await message.answer("В турнире нет оплаченных участников.")
+        return
+    prizes = {p["place"]: p["prize"] for p in data.get("prizes", [])}
+    await state.set_state(ResultFlow.entering_place)
+    await state.update_data(
+        tid=tid,
+        title=t["title"],
+        paid=paid,
+        prizes=prizes,
+        index=0,
+        assigned={},
+        used_places={},
+        force=force,
+    )
+    first = paid[0]
+    prefix = "⚠️ Перезапись результатов" if force else "Ввод результатов"
+    text = (
+        f"{prefix} турнира #{tid} «{t['title']}».\n"
+        f"Участников: {len(paid)}.\n\n"
+        f"Введи место (1–9) для игрока:\n"
+        f"1 из {len(paid)}: {first['bs_nick']} ({first['bs_tag']})\n\n"
+        f"/cancel — отменить"
+    )
+    await message.answer(text)
+
+
+@dp.message(ResultFlow.entering_place)
+async def step_place(message: Message, state: FSMContext):
+    txt = message.text.strip()
+    if not txt.isdigit():
+        await message.answer("Введи число (место 1–9).")
+        return
+    place = int(txt)
+    if place < 1 or place > 9:
+        await message.answer("Место должно быть 1–9. Попробуй ещё:")
+        return
+    data = await state.get_data()
+    used = data.get("used_places", {})
+    if place in used:
+        await message.answer(f"Место {place} уже занято игроком {used[place]}. Введи другое.")
+        return
+    paid = data["paid"]
+    index = data["index"]
+    assigned = data.get("assigned", {})
+    prizes = data.get("prizes", {})
+    force = data.get("force", False)
+    current = paid[index]
+    assigned[str(current["telegram_id"])] = place
+    used[place] = current["bs_nick"]
+    index += 1
+    if index >= len(paid):
+        results = []
+        for tg_id_str, pl in assigned.items():
+            tg_id = int(tg_id_str)
+            prize_val = prizes.get(pl, 0)
+            results.append({"telegram_id": tg_id, "place": pl, "prize": prize_val})
+        await state.clear()
+        res = await api_post(f"/api/admin/tournaments/{data['tid']}/result", {
+            "results": results,
+            "force": force
+        }, admin=True)
+        if res.get("status") != "ok":
+            await message.answer(f"Ошибка сохранения: {res.get('message')}")
+            return
+        lines = [f"✅ Турнир #{data['tid']} «{data['title']}» сохранён.\n"]
+        lines.append("Результаты:")
+        sorted_results = sorted(results, key=lambda x: x["place"])
+        nick_by_tg = {p["telegram_id"]: p["bs_nick"] for p in paid}
+        for r in sorted_results:
+            nick = nick_by_tg.get(r["telegram_id"], "—")
+            lines.append(f"{r['place']} место — {nick} (+{r['prize']} ₽)")
+        await message.answer("\n".join(lines))
+        result_lines = []
+        for r in sorted_results:
+            nick = nick_by_tg.get(r["telegram_id"], "—")
+            suffix = f" ({r['prize']} ₽)" if r["prize"] > 0 else ""
+            result_lines.append(f"{r['place']} место — {nick}{suffix}")
+        results_text = "\n".join(result_lines)
+        for p in paid:
+            try:
+                await bot.send_message(
+                    p["telegram_id"],
+                    f"🏁 Турнир «{data['title']}» завершён!\n\n"
+                    f"Результаты:\n{results_text}"
+                )
+            except Exception as e:
+                logging.error(f"notify all results error: {e}")
+        for r in sorted_results:
+            prize_val = r["prize"]
+            if prize_val > 0:
+                try:
+                    await bot.send_message(
+                        r["telegram_id"],
+                        f"🏆 Поздравляем! Ты занял {r['place']} место в турнире «{data['title']}».\n"
+                        f"Приз: {prize_val} ₽\n\n"
+                        f"⚠️ Чтобы получить вознаграждение, открой Mini App → Профиль → «Реквизиты для получения приза» и укажи, куда перевести деньги."
+                    )
+                except Exception as e:
+                    logging.error(f"notify winner error: {e}")
+        return
+    await state.update_data(index=index, assigned=assigned, used_places=used)
+    nxt = paid[index]
+    await message.answer(
+        f"Принято: {current['bs_nick']} — {place} место.\n\n"
+        f"Введи место (1–9) для игрока:\n"
+        f"{index+1} из {len(paid)}: {nxt['bs_nick']} ({nxt['bs_tag']})"
+    )
+
+
+@dp.message(Command("payouts"))
+@admin_only
+async def cmd_payouts(message: Message):
+    args = message.text.split()
+    if len(args) != 2 or not args[1].isdigit():
+        await message.answer("Использование: /payouts <id_турнира>")
+        return
+    tid = int(args[1])
+    data = await api_get(f"/api/admin/tournaments/{tid}/payouts", admin=True)
+    if data.get("status") != "ok":
+        await message.answer(f"Ошибка: {data.get('message')}")
+        return
+    payouts = data.get("payouts", [])
+    if not payouts:
+        await message.answer("Нет призовых выплат по этому турниру (либо призы не установлены, либо результаты не введены).")
+        return
+    lines = [f"💸 Выплаты по турниру #{tid}:"]
+    total = 0
+    for p in payouts:
+        details = p.get("payout_details") or "❌ не указаны"
+        lines.append(
+            f"\n{p['place']} место — {p['bs_nick']} ({p['bs_tag']}) — {p['prize']} ₽\n"
+            f"   Реквизиты: {details}"
+        )
+        total += p["prize"]
+    lines.append(f"\nИтого к выплате: {total} ₽")
+    await message.answer("\n".join(lines))
+
+
+async def health_check(request):
+    return web.Response(text="ok")
+
+
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get("/", health_check)
+    app.router.add_get("/health", health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", "8000"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logging.info(f"Health check server on port {port}")
+
+
+async def main():
+    logging.info("RIFT BOT запущен на хостинге!")
+    asyncio.create_task(poll_pending())
+    asyncio.create_task(start_web_server())
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
