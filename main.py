@@ -267,6 +267,7 @@ async def cmd_admin(message: Message):
         "/result <id> — ввести результаты\n"
         "/editresult <id> — переписать результаты\n"
         "/payouts <id> — реквизиты для выплат\n"
+        "/paid <id> <место> — отметить приз выплаченным (off — снять)\n"
         "/lobby <id> <код> [<ссылка>] — сохранить лобби и разослать\n\n"
         "РЕДАКТИРОВАНИЕ:\n"
         "/settour <id> title/fee/map/start <значение>\n"
@@ -651,6 +652,8 @@ async def cmd_tour(message: Message):
             else:
                 if p.get("place"):
                     line += f" | место {p['place']}, {p['prize']} ₽"
+                    if p.get("prize", 0) > 0:
+                        line += " ✅" if p.get("prize_paid") else " ⏳"
             text += line + "\n"
     else:
         text += "\nУчастников нет.\n"
@@ -1040,13 +1043,57 @@ async def cmd_payouts(message: Message):
     total = 0
     for p in payouts:
         details = p.get("payout_details") or "❌ не указаны"
+        mark = "✅ выплачено" if p.get("prize_paid") else "⏳ ожидает"
         lines.append(
-            f"\n{p['place']} место — {p['bs_nick']} ({p['bs_tag']}) — {p['prize']} ₽\n"
+            f"\n{p['place']} место — {p['bs_nick']} ({p['bs_tag']}) — {p['prize']} ₽  [{mark}]\n"
             f"   Реквизиты: {details}"
         )
         total += p["prize"]
     lines.append(f"\nИтого к выплате: {total} ₽")
+    lines.append("\nОтметить выплату: /paid <id_турнира> <место>")
     await message.answer("\n".join(lines))
+
+
+@dp.message(Command("paid"))
+@admin_only
+async def cmd_paid(message: Message):
+    args = message.text.split()
+    if len(args) < 3 or not args[1].isdigit() or not args[2].isdigit():
+        await message.answer(
+            "Использование:\n"
+            "/paid <id_турнира> <место> — отметить приз выплаченным\n"
+            "/paid <id_турнира> <место> off — снять отметку\n"
+            "Пример: /paid 5 1"
+        )
+        return
+    tid = int(args[1])
+    place = int(args[2])
+    if place < 1 or place > 9:
+        await message.answer("Место должно быть 1-9.")
+        return
+    paid = True
+    if len(args) >= 4 and args[3].lower() in ("off", "нет", "снять"):
+        paid = False
+
+    data = await api_post("/api/admin/tournaments/mark_paid", {
+        "tournament_id": tid,
+        "place": place,
+        "paid": paid
+    }, admin=True)
+
+    if data.get("status") != "ok":
+        await message.answer(f"Ошибка: {data.get('message')}")
+        return
+
+    if paid:
+        await message.answer(
+            f"✅ Приз за {place} место в турнире #{tid} отмечен как выплаченный.\n"
+            f"Игрок: {data.get('bs_nick')} — {data.get('prize')} ₽"
+        )
+    else:
+        await message.answer(
+            f"↩️ Отметка о выплате снята: {place} место в турнире #{tid}."
+        )
 
 
 @dp.message(Command("lobby"))
