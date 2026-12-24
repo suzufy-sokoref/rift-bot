@@ -4,10 +4,11 @@ import base64
 import os
 import httpx
 from aiohttp import web
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, BaseMiddleware
 from aiogram.filters import Command
 from aiogram.types import (
-    InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo, Message, CallbackQuery
+    InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo, Message, CallbackQuery,
+    TelegramObject
 )
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -19,6 +20,8 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 API_URL = os.getenv("API_URL", "https://rift-api-hzv9.onrender.com")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://glittery-dolphin-1fbc26.netlify.app")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+CHANNEL_USERNAME = os.getenv("CHANNEL_USERNAME", "RIFTBS")
+CHANNEL_URL = f"https://t.me/{CHANNEL_USERNAME}"
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -37,6 +40,75 @@ class CreateTour(StatesGroup):
 
 class ResultFlow(StatesGroup):
     entering_place = State()
+
+
+# ============ SUBSCRIPTION CHECK ============
+
+async def is_subscribed(user_id: int) -> bool:
+    """Проверяет подписку пользователя на канал."""
+    if user_id == ADMIN_ID:
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id=f"@{CHANNEL_USERNAME}", user_id=user_id)
+        status = member.status
+        if status in ("creator", "administrator", "member"):
+            return True
+        if status == "restricted":
+            return bool(getattr(member, "is_member", False))
+        return False
+    except Exception as e:
+        logging.error(f"is_subscribed error: {e}")
+        return True  # на ошибках не блокируем
+
+
+async def send_subscribe_gate(chat_id: int):
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Подписаться на канал", url=CHANNEL_URL)],
+        [InlineKeyboardButton(text="✅ Я подписался", callback_data="check_sub")]
+    ])
+    try:
+        await bot.send_message(
+            chat_id,
+            f"🔒 Чтобы пользоваться RIFT, подпишись на наш канал @{CHANNEL_USERNAME}.\n\n"
+            f"После подписки нажми «Я подписался».",
+            reply_markup=kb
+        )
+    except Exception as e:
+        logging.error(f"send_subscribe_gate error: {e}")
+
+
+class SubscriptionMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event: TelegramObject, data: dict):
+        user = data.get("event_from_user")
+        if user is None:
+            return await handler(event, data)
+        if user.id == ADMIN_ID:
+            return await handler(event, data)
+
+        # Пропускаем /start и callback check_sub — у них своя логика проверки
+        if isinstance(event, Message) and event.text and event.text.startswith("/start"):
+            return await handler(event, data)
+        if isinstance(event, CallbackQuery) and event.data == "check_sub":
+            return await handler(event, data)
+
+        # Проверка подписки
+        if not await is_subscribed(user.id):
+            if isinstance(event, Message):
+                await send_subscribe_gate(event.chat.id)
+            elif isinstance(event, CallbackQuery):
+                try:
+                    await event.answer("Сначала подпишись на канал", show_alert=True)
+                except Exception:
+                    pass
+                if event.message:
+                    await send_subscribe_gate(event.message.chat.id)
+            return
+
+        return await handler(event, data)
+
+
+dp.message.middleware(SubscriptionMiddleware())
+dp.callback_query.middleware(SubscriptionMiddleware())
 
 
 def admin_only(func):
@@ -133,6 +205,12 @@ async def poll_pending():
 
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
+    # Проверка подписки для не-админа
+    if message.from_user.id != ADMIN_ID:
+        if not await is_subscribed(message.from_user.id):
+            await send_subscribe_gate(message.chat.id)
+            return
+
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Открыть RIFT", web_app=WebAppInfo(url=WEBAPP_URL))]
     ])
@@ -140,6 +218,27 @@ async def cmd_start(message: Message):
         f"Привет, {message.from_user.first_name}! Это RIFT. Жми кнопку ниже:",
         reply_markup=kb
     )
+
+
+@dp.callback_query(lambda c: c.data == "check_sub")
+async def cb_check_sub(callback: CallbackQuery):
+    if await is_subscribed(callback.from_user.id):
+        await callback.answer("Подписка подтверждена ✓")
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Открыть RIFT", web_app=WebAppInfo(url=WEBAPP_URL))]
+        ])
+        try:
+            await callback.message.edit_text(
+                f"Отлично, {callback.from_user.first_name}! Теперь ты можешь пользоваться RIFT. Жми кнопку:",
+                reply_markup=kb
+            )
+        except Exception:
+            await callback.message.answer(
+                f"Отлично, {callback.from_user.first_name}! Теперь ты можешь пользоваться RIFT.",
+                reply_markup=kb
+            )
+    else:
+        await callback.answer("Ты ещё не подписан. Подпишись и попробуй снова.", show_alert=True)
 
 
 @dp.message(Command("admin"))
@@ -154,7 +253,8 @@ async def cmd_admin(message: Message):
         "/deltour <id> — удалить (не завершённый)\n"
         "/result <id> — ввести результаты\n"
         "/editresult <id> — переписать результаты\n"
-        "/payouts <id> — реквизиты для выплат\n\n"
+        "/payouts <id> — реквизиты для выплат\n"
+        "/lobby <id> <код> [<ссылка>] — сохранить лобби и разослать\n\n"
         "РЕДАКТИРОВАНИЕ:\n"
         "/settour <id> title/fee/map <значение>\n"
         "/tourphoto <id> — прикрепить фото (ответом на фото)\n"
@@ -437,6 +537,8 @@ async def cmd_tournaments(message: Message):
         if t.get("map_name"):
             line += f" | карта: {t['map_name']}"
         line += f"\n   оплачено: {t['paid_count']}/9, ожидает: {t['pending_count']}"
+        if t.get("lobby_id"):
+            line += f"\n   лобби: {t['lobby_id']}"
         lines.append(line)
     lines.append("\nДетали: /tour <id>")
     await message.answer("\n".join(lines))
@@ -461,6 +563,10 @@ async def cmd_tour(message: Message):
     text += f"Взнос: {t['entry_fee']} ₽\n"
     if t.get("map_name"):
         text += f"Карта: {t['map_name']}\n"
+    if t.get("lobby_id"):
+        text += f"Лобби: {t['lobby_id']}\n"
+    if t.get("lobby_link"):
+        text += f"Ссылка: {t['lobby_link']}\n"
     text += "\nПризы по местам:\n"
     text += ", ".join([f"{p['place']}→{p['prize']}₽" for p in prizes]) + "\n"
     if ps:
@@ -801,7 +907,7 @@ async def cmd_payouts(message: Message):
         return
     payouts = data.get("payouts", [])
     if not payouts:
-        await message.answer("Нет призовых выплат по этому турниру (либо призы не установлены, либо результаты не введены).")
+        await message.answer("Нет призовых выплат по этому турниру.")
         return
     lines = [f"💸 Выплаты по турниру #{tid}:"]
     total = 0
@@ -814,6 +920,63 @@ async def cmd_payouts(message: Message):
         total += p["prize"]
     lines.append(f"\nИтого к выплате: {total} ₽")
     await message.answer("\n".join(lines))
+
+
+@dp.message(Command("lobby"))
+@admin_only
+async def cmd_lobby(message: Message):
+    args = message.text.split()
+    if len(args) < 3 or not args[1].isdigit():
+        await message.answer(
+            "Использование: /lobby <id_турнира> <код_лобби> [<ссылка>]\n"
+            "Пример: /lobby 5 ABC123 https://link.brawlstars.com/...\n"
+            "Или: /lobby 5 ABC123 (без ссылки)"
+        )
+        return
+    tid = int(args[1])
+    lobby_id = args[2].strip()
+    lobby_link = args[3].strip() if len(args) >= 4 else None
+
+    data = await api_post("/api/admin/tournaments/lobby", {
+        "tournament_id": tid,
+        "lobby_id": lobby_id,
+        "lobby_link": lobby_link
+    }, admin=True)
+
+    if data.get("status") != "ok":
+        await message.answer(f"Ошибка: {data.get('message')}")
+        return
+
+    title = data.get("title", "")
+    participants = data.get("participants", [])
+
+    sent = 0
+    text_parts = [f"🎮 Лобби для турнира «{title}» создано!\n"]
+    text_parts.append(f"ID лобби: {lobby_id}")
+    if lobby_link:
+        text_parts.append(f"Ссылка: {lobby_link}")
+    text_parts.append(f"\nЗаходи в Brawl Stars и присоединяйся.")
+    notify_text = "\n".join(text_parts)
+
+    kb = None
+    if lobby_link:
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Открыть лобби в Brawl Stars", url=lobby_link)]
+        ])
+
+    for p_tg in participants:
+        try:
+            await bot.send_message(p_tg, notify_text, reply_markup=kb)
+            sent += 1
+        except Exception as e:
+            logging.error(f"lobby notify error to {p_tg}: {e}")
+
+    await message.answer(
+        f"✅ Лобби сохранено и разослано.\n"
+        f"ID: {lobby_id}\n"
+        f"Ссылка: {lobby_link or '—'}\n"
+        f"Уведомлено участников: {sent}/{len(participants)}"
+    )
 
 
 async def health_check(request):
