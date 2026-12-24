@@ -36,6 +36,7 @@ class CreateTour(StatesGroup):
     fee = State()
     map_name = State()
     map_image = State()
+    start_at = State()
 
 
 class ResultFlow(StatesGroup):
@@ -45,7 +46,6 @@ class ResultFlow(StatesGroup):
 # ============ SUBSCRIPTION CHECK ============
 
 async def is_subscribed(user_id: int) -> bool:
-    """Проверяет подписку пользователя на канал."""
     if user_id == ADMIN_ID:
         return True
     try:
@@ -58,7 +58,7 @@ async def is_subscribed(user_id: int) -> bool:
         return False
     except Exception as e:
         logging.error(f"is_subscribed error: {e}")
-        return True  # на ошибках не блокируем
+        return True
 
 
 async def send_subscribe_gate(chat_id: int):
@@ -85,13 +85,11 @@ class SubscriptionMiddleware(BaseMiddleware):
         if user.id == ADMIN_ID:
             return await handler(event, data)
 
-        # Пропускаем /start и callback check_sub — у них своя логика проверки
         if isinstance(event, Message) and event.text and event.text.startswith("/start"):
             return await handler(event, data)
         if isinstance(event, CallbackQuery) and event.data == "check_sub":
             return await handler(event, data)
 
-        # Проверка подписки
         if not await is_subscribed(user.id):
             if isinstance(event, Message):
                 await send_subscribe_gate(event.chat.id)
@@ -136,6 +134,23 @@ async def api_post(path, payload, admin=False):
     async with httpx.AsyncClient(timeout=30) as client:
         r = await client.post(API_URL + path, json=payload, headers=headers)
         return r.json()
+
+
+def fmt_start_at(iso_str):
+    """Форматирует ISO-строку start_at в 'ДД.ММ ЧЧ:ММ МСК'."""
+    if not iso_str:
+        return None
+    try:
+        from datetime import datetime, timedelta
+        # Убираем таймзону, если есть
+        s = iso_str.split("+")[0].split("Z")[0]
+        if "." in s:
+            s = s.split(".")[0]
+        dt = datetime.fromisoformat(s)
+        dt_msk = dt + timedelta(hours=3)
+        return dt_msk.strftime("%d.%m %H:%M МСК")
+    except Exception:
+        return iso_str
 
 
 async def poll_pending():
@@ -205,7 +220,6 @@ async def poll_pending():
 
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
-    # Проверка подписки для не-админа
     if message.from_user.id != ADMIN_ID:
         if not await is_subscribed(message.from_user.id):
             await send_subscribe_gate(message.chat.id)
@@ -256,7 +270,7 @@ async def cmd_admin(message: Message):
         "/payouts <id> — реквизиты для выплат\n"
         "/lobby <id> <код> [<ссылка>] — сохранить лобби и разослать\n\n"
         "РЕДАКТИРОВАНИЕ:\n"
-        "/settour <id> title/fee/map <значение>\n"
+        "/settour <id> title/fee/map/start <значение>\n"
         "/tourphoto <id> — прикрепить фото (ответом на фото)\n"
         "/setprize <id> <место 1-9> <сумма>\n\n"
         "ШАБЛОН:\n"
@@ -378,7 +392,7 @@ async def cmd_newtour(message: Message, state: FSMContext):
     tmpl = tdata.get("template") if tdata.get("status") == "ok" else None
     if not tmpl:
         await state.set_state(CreateTour.title)
-        await message.answer("Шаблона нет. Создаём с нуля.\n\nШаг 1/4. Введи название турнира:")
+        await message.answer("Шаблона нет. Создаём с нуля.\n\nШаг 1/5. Введи название турнира:")
         return
     has_photo = "есть" if tmpl.get("map_image") else "нет"
     prizes_str = ", ".join([f"{p['place']}→{p['prize']}₽" for p in tmpl.get("prizes", [])])
@@ -414,13 +428,54 @@ async def cb_template_choice(callback: CallbackQuery, state: FSMContext):
         await state.update_data(use_template=True, template=tmpl)
         await state.set_state(CreateTour.title)
         await callback.message.edit_text(
-            f"Используем шаблон.\n\nШаг 1/1. Введи название турнира\n(по умолчанию: {tmpl.get('title')}):"
+            f"Используем шаблон.\n\nШаг 1/2. Введи название турнира\n(по умолчанию: {tmpl.get('title')}):"
         )
     else:
         await state.update_data(use_template=False)
         await state.set_state(CreateTour.title)
-        await callback.message.edit_text("Ок, с нуля.\n\nШаг 1/4. Введи название турнира:")
+        await callback.message.edit_text("Ок, с нуля.\n\nШаг 1/5. Введи название турнира:")
     await callback.answer()
+
+
+def parse_start_at(text: str):
+    """Парсит дату/время старта.
+    Форматы:
+      '2026-12-25 20:00' — дата и время
+      '25.12 20:00' — без года (текущий/следующий)
+      '+' — пропустить (без даты)
+    Возвращает (iso_str, error_msg). iso_str = None если пропустить.
+    """
+    from datetime import datetime, timedelta
+    text = text.strip()
+    if text in ("-", "нет", "пропустить"):
+        return None, None
+
+    # ISO: YYYY-MM-DD HH:MM
+    try:
+        dt = datetime.strptime(text, "%Y-%m-%d %H:%M")
+        return dt.strftime("%Y-%m-%dT%H:%M:%S"), None
+    except ValueError:
+        pass
+
+    # DD.MM HH:MM
+    try:
+        now = datetime.now()
+        dt = datetime.strptime(text, "%d.%m %H:%M")
+        dt = dt.replace(year=now.year)
+        if dt < now - timedelta(days=1):
+            dt = dt.replace(year=now.year + 1)
+        return dt.strftime("%Y-%m-%dT%H:%M:%S"), None
+    except ValueError:
+        pass
+
+    # DD.MM.YYYY HH:MM
+    try:
+        dt = datetime.strptime(text, "%d.%m.%Y %H:%M")
+        return dt.strftime("%Y-%m-%dT%H:%M:%S"), None
+    except ValueError:
+        pass
+
+    return None, "Не понял формат. Пример: 25.12 20:00 или 2026-12-25 20:00"
 
 
 @dp.message(CreateTour.title)
@@ -432,37 +487,17 @@ async def step_title(message: Message, state: FSMContext):
     data = await state.get_data()
     use_template = data.get("use_template", False)
     if use_template:
-        tmpl = data.get("template") or {}
-        await state.clear()
-        payload = {
-            "title": title,
-            "entry_fee": tmpl.get("entry_fee", 100),
-            "map_name": tmpl.get("map_name"),
-            "map_image": tmpl.get("map_image"),
-        }
-        result = await api_post("/api/admin/tournaments/create", payload, admin=True)
-        if result.get("status") != "ok":
-            await message.answer(f"Ошибка: {result.get('message')}")
-            return
-        t = result["tournament"]
-        prizes = tmpl.get("prizes") or []
-        if prizes:
-            await api_post("/api/admin/tournaments/prizes", {
-                "tournament_id": t["id"],
-                "prizes": prizes
-            }, admin=True)
-        text = f"Турнир #{t['id']} создан из шаблона.\n"
-        text += f"Название: {t['title']}\n"
-        text += f"Взнос: {t['entry_fee']} ₽\n"
-        if t.get("map_name"):
-            text += f"Карта: {t['map_name']}\n"
-        prizes_str = ", ".join([f"{p['place']}→{p['prize']}₽" for p in prizes])
-        text += f"Призы: {prizes_str or '0'}"
-        await message.answer(text)
+        await state.update_data(title=title)
+        await state.set_state(CreateTour.start_at)
+        await message.answer(
+            "Шаг 2/2. Когда старт?\n"
+            "Форматы: `25.12 20:00` (МСК) или `2026-12-25 20:00`\n"
+            "Или `-`, чтобы без даты"
+        )
         return
     await state.update_data(title=title)
     await state.set_state(CreateTour.fee)
-    await message.answer("Шаг 2/4. Введи стоимость участия (число, в рублях):")
+    await message.answer("Шаг 2/5. Введи стоимость участия (число, в рублях):")
 
 
 @dp.message(CreateTour.fee)
@@ -476,7 +511,7 @@ async def step_fee(message: Message, state: FSMContext):
         return
     await state.update_data(fee=fee)
     await state.set_state(CreateTour.map_name)
-    await message.answer("Шаг 3/4. Введи название карты:\n(или «-», чтобы пропустить)")
+    await message.answer("Шаг 3/5. Введи название карты:\n(или «-», чтобы пропустить)")
 
 
 @dp.message(CreateTour.map_name)
@@ -485,7 +520,7 @@ async def step_map_name(message: Message, state: FSMContext):
     map_name = None if val == "-" else val
     await state.update_data(map_name=map_name)
     await state.set_state(CreateTour.map_image)
-    await message.answer("Шаг 4/4. Прикрепи фото карты:\n(или «-», чтобы пропустить)")
+    await message.answer("Шаг 4/5. Прикрепи фото карты:\n(или «-», чтобы пропустить)")
 
 
 @dp.message(CreateTour.map_image)
@@ -499,23 +534,60 @@ async def step_map_image(message: Message, state: FSMContext):
     elif message.text and message.text.strip() != "-":
         await message.answer("Пришли фото карты или «-» чтобы пропустить.")
         return
+    await state.update_data(map_image=map_image)
+    await state.set_state(CreateTour.start_at)
+    await message.answer(
+        "Шаг 5/5. Когда старт?\n"
+        "Форматы: `25.12 20:00` (МСК) или `2026-12-25 20:00`\n"
+        "Или `-`, чтобы без даты"
+    )
+
+
+@dp.message(CreateTour.start_at)
+async def step_start_at(message: Message, state: FSMContext):
+    start_iso, err = parse_start_at(message.text)
+    if err:
+        await message.answer(f"Ошибка: {err}\nПопробуй ещё:")
+        return
+
+    data = await state.get_data()
     await state.clear()
-    result = await api_post("/api/admin/tournaments/create", {
-        "title": data["title"],
-        "entry_fee": data["fee"],
+
+    payload = {
+        "title": data.get("title", "Турнир"),
+        "entry_fee": data.get("entry_fee", 100),
         "map_name": data.get("map_name"),
-        "map_image": map_image,
-    }, admin=True)
+        "map_image": data.get("map_image"),
+        "start_at": start_iso,
+    }
+    result = await api_post("/api/admin/tournaments/create", payload, admin=True)
     if result.get("status") != "ok":
         await message.answer(f"Ошибка: {result.get('message')}")
         return
+
     t = result["tournament"]
+
+    if data.get("use_template"):
+        prizes = (data.get("template") or {}).get("prizes") or []
+        if prizes:
+            await api_post("/api/admin/tournaments/prizes", {
+                "tournament_id": t["id"],
+                "prizes": prizes
+            }, admin=True)
+
     text = f"Турнир #{t['id']} создан.\n"
     text += f"Название: {t['title']}\n"
     text += f"Взнос: {t['entry_fee']} ₽\n"
     if t.get("map_name"):
         text += f"Карта: {t['map_name']}\n"
-    text += "\nПризы пока 0. Установи через /setprize <id> <место> <сумма>."
+    if start_iso:
+        text += f"Старт: {fmt_start_at(start_iso)}\n"
+    if data.get("use_template"):
+        prizes = (data.get("template") or {}).get("prizes") or []
+        prizes_str = ", ".join([f"{p['place']}→{p['prize']}₽" for p in prizes])
+        text += f"Призы: {prizes_str or '0'}"
+    else:
+        text += "\nПризы пока 0. Установи через /setprize <id> <место> <сумма>."
     await message.answer(text)
 
 
@@ -534,6 +606,8 @@ async def cmd_tournaments(message: Message):
     for t in ts:
         emoji = "🟢" if t["status"] == "open" else "🏁"
         line = f"{emoji} #{t['id']} «{t['title']}» — {t['status']}"
+        if t.get("start_at"):
+            line += f" | старт: {fmt_start_at(t['start_at'])}"
         if t.get("map_name"):
             line += f" | карта: {t['map_name']}"
         line += f"\n   оплачено: {t['paid_count']}/9, ожидает: {t['pending_count']}"
@@ -561,6 +635,8 @@ async def cmd_tour(message: Message):
     prizes = data.get("prizes", [])
     text = f"#{t['id']} «{t['title']}» ({t['status']})\n"
     text += f"Взнос: {t['entry_fee']} ₽\n"
+    if t.get("start_at"):
+        text += f"Старт: {fmt_start_at(t['start_at'])}\n"
     if t.get("map_name"):
         text += f"Карта: {t['map_name']}\n"
     if t.get("lobby_id"):
@@ -594,7 +670,8 @@ async def cmd_settour(message: Message):
             "Использование:\n"
             "/settour <id> title <новое>\n"
             "/settour <id> fee <число>\n"
-            "/settour <id> map <название>"
+            "/settour <id> map <название>\n"
+            "/settour <id> start <25.12 20:00>"
         )
         return
     try:
@@ -614,8 +691,14 @@ async def cmd_settour(message: Message):
         payload["entry_fee"] = int(value)
     elif field == "map":
         payload["map_name"] = value
+    elif field == "start":
+        start_iso, err = parse_start_at(value)
+        if err:
+            await message.answer(f"Ошибка: {err}")
+            return
+        payload["start_at"] = start_iso or ""
     else:
-        await message.answer("Неизвестное поле. Доступно: title, fee, map")
+        await message.answer("Неизвестное поле. Доступно: title, fee, map, start")
         return
     data = await api_post("/api/admin/tournaments/update", payload, admin=True)
     if data.get("status") == "ok":
