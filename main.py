@@ -137,12 +137,10 @@ async def api_post(path, payload, admin=False):
 
 
 def fmt_start_at(iso_str):
-    """Форматирует ISO-строку start_at в 'ДД.ММ ЧЧ:ММ МСК'."""
     if not iso_str:
         return None
     try:
         from datetime import datetime, timedelta
-        # Убираем таймзону, если есть
         s = iso_str.split("+")[0].split("Z")[0]
         if "." in s:
             s = s.split(".")[0]
@@ -265,6 +263,7 @@ async def cmd_admin(message: Message):
         "/tournaments — список турниров\n"
         "/tour <id> — детали турнира\n"
         "/deltour <id> — удалить (не завершённый)\n"
+        "/canceltour <id> [<причина>] — отменить и уведомить участников\n"
         "/result <id> — ввести результаты\n"
         "/editresult <id> — переписать результаты\n"
         "/payouts <id> — реквизиты для выплат\n"
@@ -438,26 +437,17 @@ async def cb_template_choice(callback: CallbackQuery, state: FSMContext):
 
 
 def parse_start_at(text: str):
-    """Парсит дату/время старта.
-    Форматы:
-      '2026-12-25 20:00' — дата и время
-      '25.12 20:00' — без года (текущий/следующий)
-      '+' — пропустить (без даты)
-    Возвращает (iso_str, error_msg). iso_str = None если пропустить.
-    """
     from datetime import datetime, timedelta
     text = text.strip()
     if text in ("-", "нет", "пропустить"):
         return None, None
 
-    # ISO: YYYY-MM-DD HH:MM
     try:
         dt = datetime.strptime(text, "%Y-%m-%d %H:%M")
         return dt.strftime("%Y-%m-%dT%H:%M:%S"), None
     except ValueError:
         pass
 
-    # DD.MM HH:MM
     try:
         now = datetime.now()
         dt = datetime.strptime(text, "%d.%m %H:%M")
@@ -468,7 +458,6 @@ def parse_start_at(text: str):
     except ValueError:
         pass
 
-    # DD.MM.YYYY HH:MM
     try:
         dt = datetime.strptime(text, "%d.%m.%Y %H:%M")
         return dt.strftime("%Y-%m-%dT%H:%M:%S"), None
@@ -604,7 +593,14 @@ async def cmd_tournaments(message: Message):
         return
     lines = ["Турниры:"]
     for t in ts:
-        emoji = "🟢" if t["status"] == "open" else "🏁"
+        if t["status"] == "open":
+            emoji = "🟢"
+        elif t["status"] == "finished":
+            emoji = "🏁"
+        elif t["status"] == "cancelled":
+            emoji = "❌"
+        else:
+            emoji = "❔"
         line = f"{emoji} #{t['id']} «{t['title']}» — {t['status']}"
         if t.get("start_at"):
             line += f" | старт: {fmt_start_at(t['start_at'])}"
@@ -772,6 +768,51 @@ async def cmd_deltour(message: Message):
         await message.answer(f"Ошибка: {data.get('message')}")
 
 
+@dp.message(Command("canceltour"))
+@admin_only
+async def cmd_canceltour(message: Message):
+    parts = message.text.split(maxsplit=2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer(
+            "Использование: /canceltour <id> [<причина>]\n"
+            "Пример: /canceltour 5 Не собралось 9 участников"
+        )
+        return
+    tid = int(parts[1])
+    reason = parts[2].strip() if len(parts) >= 3 else None
+
+    data = await api_post("/api/admin/tournaments/cancel", {
+        "tournament_id": tid,
+        "reason": reason
+    }, admin=True)
+
+    if data.get("status") != "ok":
+        await message.answer(f"Ошибка: {data.get('message')}")
+        return
+
+    title = data.get("title", "")
+    participants = data.get("participants", [])
+
+    sent = 0
+    notify_text = f"❌ Турнир «{title}» отменён."
+    if reason:
+        notify_text += f"\nПричина: {reason}"
+    notify_text += "\n\nЕсли ты переводил взнос — свяжись с организатором для возврата."
+
+    for p in participants:
+        try:
+            await bot.send_message(p["telegram_id"], notify_text)
+            sent += 1
+        except Exception as e:
+            logging.error(f"cancel notify error to {p['telegram_id']}: {e}")
+
+    await message.answer(
+        f"✅ Турнир #{tid} «{title}» отменён.\n"
+        f"Уведомлено участников: {sent}/{len(participants)}\n"
+        f"{'Причина: ' + reason if reason else ''}"
+    )
+
+
 @dp.message(Command("approve"))
 @admin_only
 async def cmd_approve(message: Message):
@@ -858,6 +899,9 @@ async def _start_result_flow(message: Message, state: FSMContext, tid: int, forc
         await message.answer(f"Ошибка: {data.get('message')}")
         return
     t = data["tournament"]
+    if t["status"] == "cancelled":
+        await message.answer("Турнир отменён — результаты ввести нельзя.")
+        return
     if t["status"] == "finished" and not force:
         await message.answer(
             "Турнир уже завершён.\n"
